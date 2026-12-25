@@ -52,6 +52,20 @@ class FreeplayState extends MusicBeatState
 
 	var player:MusicPlayer;
 
+	// ===== Hidden song (Midnight Signal) =====
+	// Midnight Signal stays hidden in Freeplay until Otaku Signal is cleared.
+	// If your file/folder names are different, only change them here.
+	static inline final HIDDEN_SONG_NAME:String = 'Midnight Signal';   // display name (spaces, dashes, underscores and case are ignored when comparing)
+	static inline final HIDDEN_SONG_WEEK:String = 'midnight-unlock';   // week file name (without .json) that only holds the hidden song
+	static inline final HIDDEN_SONG_UNLOCK_WEEK:String = 'otaku-0717'; // week that must be cleared (midnight-unlock.json's "weekBefore")
+	static inline final HIDDEN_SONG_FOLDER:String = 'eva';             // mod folder the hidden song lives in
+	static inline final HIDDEN_SONG_CHAR:String = 'ocblack';           // icon of the hidden song
+	static final HIDDEN_SONG_COLOR:Int = 0xFF2FA7A0;                   // rgb(47, 167, 160)
+
+	// Everything that is not a-z or 0-9 is removed, so 'Midnight Signal',
+	// 'midnight-signal', 'Midnight_Signal', 'MidnightSignal'... all become the same name
+	static final nonAlnumPattern:EReg = ~/[^a-z0-9]/g;
+
 	override function create()
 	{
 		//Paths.clearStoredMemory();
@@ -60,6 +74,8 @@ class FreeplayState extends MusicBeatState
 		persistentUpdate = true;
 		PlayState.isStoryMode = false;
 		WeekData.reloadWeekFiles(false);
+
+		var midnightUnlocked:Bool = isHiddenSongUnlocked();
 
 		#if DISCORD_ALLOWED
 		// Updating Discord Rich Presence
@@ -81,9 +97,14 @@ class FreeplayState extends MusicBeatState
 
 		for (i in 0...WeekData.weeksList.length)
 		{
-			if(weekIsLocked(WeekData.weeksList[i])) continue;
+			var weekName:String = WeekData.weeksList[i];
+			var isMidnightWeek:Bool = (StringTools.trim(weekName.toLowerCase()) == HIDDEN_SONG_WEEK);
 
-			var leWeek:WeekData = WeekData.weeksLoaded.get(WeekData.weeksList[i]);
+			// The unlock week only holds the hidden song, so keep the whole week out of Freeplay until unlocked
+			if(isMidnightWeek && !midnightUnlocked) continue;
+			if(weekIsLocked(weekName) && !(isMidnightWeek && midnightUnlocked)) continue;
+
+			var leWeek:WeekData = WeekData.weeksLoaded.get(weekName);
 			var leSongs:Array<String> = [];
 			var leChars:Array<String> = [];
 
@@ -96,6 +117,9 @@ class FreeplayState extends MusicBeatState
 			WeekData.setDirectoryFromWeek(leWeek);
 			for (song in leWeek.songs)
 			{
+				// Hide the song by name as well, so it also disappears when another week lists it
+				if(!midnightUnlocked && isHiddenSong(Std.string(song[0]))) continue;
+
 				var colors:Array<Int> = song[2];
 				if(colors == null || colors.length < 3)
 				{
@@ -105,6 +129,33 @@ class FreeplayState extends MusicBeatState
 			}
 		}
 		Mods.loadTopMod();
+
+		// The song must be added before grpSongs/iconArray are built,
+		// otherwise it would not get its own Alphabet and HealthIcon.
+		if(midnightUnlocked && !isSongAlreadyListed(HIDDEN_SONG_NAME))
+		{
+			// Use the week that holds the song (or Otaku Signal), so the right mod folder and difficulty list are used
+			var midnightWeekIndex:Int = findWeekWithSong(HIDDEN_SONG_NAME);
+			if(midnightWeekIndex < 0) midnightWeekIndex = findWeekWithSong('otaku-signal');
+			if(midnightWeekIndex < 0) midnightWeekIndex = findWeekWithSong(HIDDEN_SONG_UNLOCK_WEEK);
+			if(midnightWeekIndex < 0) midnightWeekIndex = 0;
+
+			var oldModDirectory:String = Mods.currentModDirectory;
+			Mods.currentModDirectory = HIDDEN_SONG_FOLDER;
+			addSong(HIDDEN_SONG_NAME, midnightWeekIndex, HIDDEN_SONG_CHAR, HIDDEN_SONG_COLOR);
+			Mods.currentModDirectory = oldModDirectory; // don't leave the eva mod loaded for the menu assets below
+		}
+
+		// If every week is hidden or locked, songs[curSelected] below would crash
+		if(songs.length < 1)
+		{
+			FlxTransitionableState.skipNextTransIn = true;
+			persistentUpdate = false;
+			MusicBeatState.switchState(new states.ErrorState("NO SONGS IN FREEPLAY\n\nEvery week is hidden or locked.\nPress " + accept + " to go to the Week Editor Menu.\nPress " + reject + " to return to Main Menu.",
+				function() MusicBeatState.switchState(new states.editors.WeekEditorState()),
+				function() MusicBeatState.switchState(new states.MainMenuState())));
+			return;
+		}
 
 		bg = new FlxSprite().loadGraphic(Paths.image('menuDesat'));
 		bg.antialiasing = ClientPrefs.data.antialiasing;
@@ -218,6 +269,56 @@ class FreeplayState extends MusicBeatState
 	{
 		var leWeek:WeekData = WeekData.weeksLoaded.get(name);
 		return (!leWeek.startUnlocked && leWeek.weekBefore.length > 0 && (!StoryMenuState.weekCompleted.exists(leWeek.weekBefore) || !StoryMenuState.weekCompleted.get(leWeek.weekBefore)));
+	}
+
+	// Only a real Boolean 'true' counts, so a stray 1 / "true" in the save can't unlock the song by accident
+	static function isFlagSet(value:Dynamic):Bool
+	{
+		if(value == null || !Std.isOfType(value, Bool)) return false;
+		return (value == true);
+	}
+
+	static function isHiddenSongUnlocked():Bool
+	{
+		var save:Dynamic = FlxG.save.data;
+		if(isFlagSet(save.otakuSignalCleared) || isFlagSet(save.midnightSignalUnlocked)) return true;
+
+		// Psych's own week clear data (only set when the week is finished in STORY MODE, not practice/botplay)
+		return (StoryMenuState.weekCompleted.exists(HIDDEN_SONG_UNLOCK_WEEK) && StoryMenuState.weekCompleted.get(HIDDEN_SONG_UNLOCK_WEEK) == true);
+	}
+
+	// 'Midnight Signal', 'midnight-signal', 'Midnight_Signal', 'MidnightSignal' -> 'midnightsignal'
+	static function normalizeSongName(name:String):String
+	{
+		if(name == null) return '';
+		var lower:String = StringTools.trim(name.toLowerCase());
+		var normalized:String = nonAlnumPattern.replace(lower, '');
+		return normalized.length > 0 ? normalized : lower;
+	}
+
+	static function isHiddenSong(songName:String):Bool
+		return normalizeSongName(songName) == normalizeSongName(HIDDEN_SONG_NAME);
+
+	function isSongAlreadyListed(songName:String):Bool
+	{
+		var wanted:String = normalizeSongName(songName);
+		for (entry in songs)
+			if(normalizeSongName(entry.songName) == wanted) return true;
+		return false;
+	}
+
+	// Returns the index of the first week in weeksList that contains this song, or -1 if none does
+	static function findWeekWithSong(songName:String):Int
+	{
+		var wanted:String = normalizeSongName(songName);
+		for (i in 0...WeekData.weeksList.length)
+		{
+			var leWeek:WeekData = WeekData.weeksLoaded.get(WeekData.weeksList[i]);
+			if(leWeek == null || leWeek.songs == null) continue;
+			for (song in leWeek.songs)
+				if(normalizeSongName(Std.string(song[0])) == wanted) return i;
+		}
+		return -1;
 	}
 
 	var instPlaying:Int = -1;
